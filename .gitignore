@@ -17,4 +17,6 @@ data/*
 
 # script outputs
 outputs/*
-results/*
+results/*.csv
+results/*.log
+results/*.jsonl
