@@ -213,8 +213,14 @@ class SQLGenerator:
 def clean_sql(sql: str):
     """Remove reasoning blocks and Markdown SQL fences"""
     sql = re.sub(r"<think>.*?</think>", "", sql, flags=re.DOTALL)
-    return sql.strip().replace("```sql", "").replace("```", "").strip()
-
+    sql = sql.strip().replace("```sql", "").replace("```", "").strip()
+    
+    # if "Query:" in sql:
+        
+    
+    # Remove any trailing semicolon
+    sql = sql.strip(";")
+    return sql
 
 def flatten_sql(sql: str) -> str:
     """Flatten SQL to one line for consistency"""

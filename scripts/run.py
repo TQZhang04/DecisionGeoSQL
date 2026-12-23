@@ -1,12 +1,15 @@
 import os
+from datetime import datetime
+from dotenv import load_dotenv
 import json
 #from openai import OpenAI
 from litellm import completion, embedding
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
 import numpy as np
 
 import argparse
+
+# Load environment variables from .env file
+load_dotenv()
 
 # ------------------------------
 # Parse command line arguments
@@ -16,22 +19,70 @@ parser = argparse.ArgumentParser(description="Run RAG SQL benchmark")
 parser.add_argument(
     "--model",
     type=str,
-    default="huggingface/deepseek-ai/DeepSeek-V3.2",
+    default="hosted_vllm/generator",
     help="Name of the LLM model"
 )
 
 parser.add_argument(
     "--embed_model",
     type=str,
-    default="text-embedding-3-large",
+    default="hosted_vllm/embedder",
     help="Name of the LLM model"
 )
 
 parser.add_argument(
     "--output_jsonl",
     type=str,
-    default="results/DeepSeek-V3.2.jsonl",
+    default="results/DeepSeek-R1-1.5B.jsonl",
     help="Path to output JSONL file"
+)
+
+parser.add_argument(
+    "--api_base",
+    type=str,
+    default="http://localhost:8000/v1",
+    help="Base URL for the OpenAI API"
+)
+
+parser.add_argument(
+    "--api_embed",
+    type=str,
+    default="http://localhost:8001/v1",
+    help="Base URL for the OpenAI API embedding endpoint"
+)
+
+parser.add_argument(
+    "--api_key",
+    type=str,
+    default=os.getenv("OPENAI_API_KEY", None),
+    help="API key for the OpenAI API"
+)
+
+parser.add_argument(
+    "--temperature",
+    type=float,
+    default=0.6,
+    help="Temperature for the LLM"
+)
+
+parser.add_argument(
+    "--max_tokens",
+    type=int,
+    default=2048,
+    help="Maximum tokens for the LLM response"
+)
+
+parser.add_argument(
+    "--reasoning_effort",
+    type=str,
+    default="none",
+    help="Reasoning effort for the LLM. Set to enable reasoning."
+)
+
+parser.add_argument(
+    "-v", "--verbose",
+    action="store_true",
+    help="Verbosity"
 )
 
 args = parser.parse_args()
@@ -40,6 +91,7 @@ args = parser.parse_args()
 # CONFIG
 # =========================================================
 # (MODIFIED) merged benchmark file
+VERBOSE = args.verbose
 
 INPUT_JSON = "benchmark/benchmark.jsonl"
 
@@ -48,9 +100,20 @@ OUTPUT_JSONL = args.output_jsonl
 DATA_DIR = "data/data"
 METADATA_PATH = os.path.join(DATA_DIR, "metadata_parquet.json")
 
+# Models and API configurations
 MODEL_NAME = args.model
 EMBED_MODEL = args.embed_model
+API_BASE = args.api_base
+API_EMBED = args.api_embed
+API_KEY = args.api_key
 
+# Sampling parameters
+TEMPERATURE = args.temperature
+MAX_TOKENS = args.max_tokens
+REASONING_EFFORT = args.reasoning_effort
+REASONING = REASONING_EFFORT != "none"
+
+# RAG parameters
 TOP_K = 3 # top-k used for table retrieval RAG
 TOP_COLS = 5 # top-k used for column RAG
 
@@ -77,10 +140,16 @@ Additionally, follow these rules in your response:
 # =========================================================
 # HELPERS
 # =========================================================
+def check_verbose(*args):
+    if VERBOSE:
+        print(*args)
+
 def embed(text: str):
     r = embedding(
         model=EMBED_MODEL,
-        input=text
+        api_base=API_EMBED,
+        input=text,
+        api_key=API_KEY
     )
     return np.array(r["data"][0]["embedding"])
 
@@ -299,10 +368,41 @@ def build_metadata_prompt(meta, chosen_tables, chosen_columns):
 # =========================================================
 
 def generate_sql_rag_embed():
-    
-    meta = load_metadata(METADATA_PATH)
+    print("="*40)
+    print("Running DecisionGeoSQL-Bench SQL generation script")
+    start_time = datetime.now()
+    print("Start time: %s" % start_time)
+    check_verbose("Full arguments list:")
+    check_verbose(f"""\
+Filepaths
+INPUT_JSON = {INPUT_JSON}
+OUTPUT_JSONL = {OUTPUT_JSONL}
+DATA_DIR = {DATA_DIR}
+METADATA_PATH = {METADATA_PATH}
 
-    # 1) indexing
+Models and API configurations
+MODEL_NAME = {MODEL_NAME}
+EMBED_MODEL = {EMBED_MODEL}
+API_BASE = {API_BASE}
+API_EMBED = {API_EMBED}
+API_KEY = {API_KEY}
+
+Sampling parameters
+TEMPERATURE = {TEMPERATURE}
+MAX_TOKENS = {MAX_TOKENS}
+REASONING = {REASONING}
+REASONING_EFFORT = {REASONING_EFFORT}
+
+RAG parameters
+TOP_K = {TOP_K}
+TOP_COLS = {TOP_COLS}
+        """
+    )
+    print("="*40)
+    print()
+
+    print("Loading metadata...")
+    meta = load_metadata(METADATA_PATH)
     table_index = build_table_index(meta)
     col_index = build_column_index(meta)
 
@@ -310,26 +410,30 @@ def generate_sql_rag_embed():
     fout = open(OUTPUT_JSONL, "w", encoding="utf-8")
 
     # 2) load merged benchmark
+    print("Loading benchmark...")
     benchmark_episodes = []
     with open(INPUT_JSON, "r", encoding="utf-8") as f:
         for line in f:
             benchmark_episodes.append(json.loads(line))
-    # TEMP
-    benchmark_episodes=benchmark_episodes[:5]
+            
     # 3) iterate over all prompts
-    for item in benchmark_episodes:
+    print("Iterating over benchmark prompts...")
+    for i, item in enumerate(benchmark_episodes):
         n_prompts = len(benchmark_episodes)
         record = {
             "item_id": item["item_id"],
             "level": item["level"],
         }
+        
+        pid = item["item_id"]
+        print("\n[%s] Processing episode %d of %d:" 
+            % (pid, i+1, n_prompts))
+        
         for para in ["canonical_prompt", "paraphrase_prompt"]:
-            pid = item["item_id"] + ("_og" if para == "canonical_prompt" else "_pp")
             prompt = item[para]
             
             level = item["level"]
-
-            print(f"\n[{pid}] Processing question:\n{prompt}")
+            print(prompt)
 
             # STEP 1: retrieve tables
             chosen_tables, table_scores = retrieve_tables(prompt, table_index, TOP_K)
@@ -352,37 +456,50 @@ def generate_sql_rag_embed():
                 resp = completion(
                     model=MODEL_NAME,
                     messages=[
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "system", "content": metadata_prompt},
+                        {"role": "user", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": metadata_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
-                    temperature=0,
+                    temperature=TEMPERATURE,
+                    api_key=API_KEY,
+                    api_base=API_BASE,
+                    max_tokens=MAX_TOKENS,
+                    reasoning_effort=REASONING_EFFORT,
+                    extra_body={
+                        "chat_template_kwargs": {
+                            "enable_thinking": REASONING,
+                            "thinking": REASONING
+                            }
+                        }
                 )
+                print(resp)
                 sql = clean_sql(resp["choices"][0]["message"]["content"])
                 sql = flatten_sql(sql)
-
+                reasoning = resp.choices[0].message.get("reasoning_content", None)
 
             except Exception as e:
-                print(f"[ERROR] GPT failed on {pid}: {e}")
+                print(f"[ERROR] LLM failed on {pid}: {e}")
                 sql = None
+                reasoning = None
 
             record[para] = {
                 "id": pid,
                 "question": prompt,
                 "generated_sql": sql,
+                "reasoning": reasoning,
                 "chosen_tables": chosen_tables,
                 "chosen_columns": {
                     t: [c for c, _, d in cols] for t, cols in chosen_columns.items()
                 },
                 "table_scores": table_scores,
             }
-
         fout.write(json.dumps(record, ensure_ascii=False) + "\n")
         fout.flush()
-
+        print()
     fout.close()
     print(f"\n[DONE] Saved SQL to {OUTPUT_JSONL}")
-
+    print("End time: %s" % datetime.now())
+    print("Total time: %s" % (datetime.now() - start_time))
 
 if __name__ == "__main__":
     generate_sql_rag_embed()
